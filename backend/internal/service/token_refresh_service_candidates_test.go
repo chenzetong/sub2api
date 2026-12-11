@@ -167,6 +167,20 @@ func (r *refreshNowRepo) UpdateCredentials(_ context.Context, _ int64, credentia
 	return nil
 }
 
+func (r *refreshNowRepo) UpdateOpenAIOAuthCredentialsIfUnchanged(
+	ctx context.Context,
+	id int64,
+	expectedCredentials map[string]any,
+	expectedProxyID *int64,
+	credentials map[string]any,
+) (bool, error) {
+	if r.account.ID != id || !reflect.DeepEqual(r.account.Credentials, expectedCredentials) ||
+		!reflect.DeepEqual(r.account.ProxyID, expectedProxyID) {
+		return false, nil
+	}
+	return true, r.UpdateCredentials(ctx, id, credentials)
+}
+
 type refreshNowRefresher struct {
 	calls int
 }
