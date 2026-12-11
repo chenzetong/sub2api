@@ -52,6 +52,7 @@ describe('UsageStatsCards', () => {
       global: {
         stubs: {
           Icon: true,
+          Teleport: true,
         },
       },
     })
@@ -63,9 +64,9 @@ describe('UsageStatsCards', () => {
     expect(text).toContain('12')
     expect(text).toContain('Cache Read')
     expect(text).toContain('22')
-    expect(wrapper.html()).toContain('right-0 top-full')
-    expect(wrapper.html()).toContain('w-[min(14rem,calc(100vw-2rem))]')
-    expect(wrapper.html()).toContain('sm:left-1/2 sm:right-auto sm:w-56 sm:-translate-x-1/2')
+    const tooltip = wrapper.get('[role="tooltip"]')
+    expect(tooltip.classes()).toContain('fixed')
+    expect(tooltip.classes()).toContain('max-w-[calc(100vw-1rem)]')
   })
 
   it('keeps the cache tooltip out of the layout while it is hidden', () => {
@@ -76,17 +77,13 @@ describe('UsageStatsCards', () => {
       global: {
         stubs: {
           Icon: true,
+          Teleport: true,
         },
       },
     })
 
-    const tooltip = wrapper.findAll('span').find((el) => el.classes().includes('group-hover:block'))
-
-    expect(tooltip).toBeDefined()
-    // `opacity-0` hides the tooltip visually but keeps it in the layout, so its
-    // fixed width still widens the document and causes horizontal scrolling on
-    // narrow screens. `hidden` (display: none) takes it out of the flow.
-    expect(tooltip?.classes()).toContain('hidden')
-    expect(tooltip?.classes()).not.toContain('opacity-0')
+    // 浮层挂到 body 且默认 display: none，固定宽度不会撑宽窄屏页面
+    const tooltip = wrapper.get('[role="tooltip"]')
+    expect(tooltip.isVisible()).toBe(false)
   })
 })
