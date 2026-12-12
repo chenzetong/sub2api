@@ -2961,6 +2961,9 @@
           <button
             type="button"
             data-testid="auto-reset-credit-enabled"
+            role="switch"
+            :aria-checked="autoResetCreditEnabled"
+            :aria-label="t('admin.accounts.autoResetCredit.title')"
             @click="autoResetCreditEnabled = !autoResetCreditEnabled"
             :class="[
               'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
@@ -2975,7 +2978,7 @@
             />
           </button>
         </div>
-        <div class="grid gap-4 sm:grid-cols-2">
+        <div class="grid gap-4 sm:grid-cols-3">
           <div>
             <label class="mb-2 flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
               <input
@@ -3020,6 +3023,32 @@
               class="input"
               :disabled="!autoResetCreditEnabled || !autoResetCredit7dSelected"
               data-testid="auto-reset-credit-7d-threshold"
+            />
+          </div>
+          <div>
+            <label class="mb-2 flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
+              <input
+                v-model="autoResetCreditExpirySelected"
+                type="checkbox"
+                class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500 dark:border-dark-500"
+                :disabled="!autoResetCreditEnabled"
+                data-testid="auto-reset-credit-expiry-condition"
+              />
+              {{ t('admin.accounts.autoResetCredit.conditionExpiry') }}
+            </label>
+            <label class="input-label" for="auto-reset-credit-expiry-minutes">
+              {{ t('admin.accounts.autoResetCredit.expiryMinutes') }}
+            </label>
+            <input
+              id="auto-reset-credit-expiry-minutes"
+              v-model.number="autoResetCreditExpiryMinutes"
+              type="number"
+              min="1"
+              max="1440"
+              step="1"
+              class="input"
+              :disabled="!autoResetCreditEnabled || !autoResetCreditExpirySelected"
+              data-testid="auto-reset-credit-expiry-minutes"
             />
           </div>
         </div>
@@ -4277,6 +4306,10 @@ const autoPause7dDisabled = ref(false)
 const autoResetCreditEnabled = ref(false)
 const autoResetCredit5hSelected = ref(true)
 const autoResetCredit7dSelected = ref(true)
+const autoResetCreditExpirySelected = ref(false)
+const autoResetCreditExpiryMinutes = ref(30)
+const isValidExpiryMinutes = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 1440
 const autoResetCredit5hThreshold = ref(100)
 const autoResetCredit7dThreshold = ref(100)
 const isValidAutoResetThreshold = (value: number) => Number.isFinite(value) && value >= 0.1 && value <= 100
@@ -4883,6 +4916,9 @@ const syncFormFromAccount = (newAccount: Account | null) => {
 	autoResetCreditEnabled.value = extra?.auto_reset_credit_enabled === true
 	autoResetCredit5hSelected.value = extra?.auto_reset_credit_5h_disabled !== true
 	autoResetCredit7dSelected.value = extra?.auto_reset_credit_7d_disabled !== true
+	const expiryMinutes = extra?.auto_reset_credit_expiry_minutes
+	autoResetCreditExpirySelected.value = isValidExpiryMinutes(expiryMinutes)
+	autoResetCreditExpiryMinutes.value = isValidExpiryMinutes(expiryMinutes) ? expiryMinutes : 30
 	autoResetCredit5hThreshold.value =
 		typeof extra?.auto_reset_credit_5h_threshold === 'number' ? extra.auto_reset_credit_5h_threshold * 100 : 100
 	autoResetCredit7dThreshold.value =
@@ -5939,8 +5975,12 @@ const handleSubmit = async () => {
     !isSparkShadow.value &&
     autoResetCreditEnabled.value
   ) {
-    if (!autoResetCredit5hSelected.value && !autoResetCredit7dSelected.value) {
+    if (!autoResetCredit5hSelected.value && !autoResetCredit7dSelected.value && !autoResetCreditExpirySelected.value) {
       appStore.showError(t('admin.accounts.autoResetCredit.conditionRequired'))
+      return
+    }
+    if (autoResetCreditExpirySelected.value && !isValidExpiryMinutes(autoResetCreditExpiryMinutes.value)) {
+      appStore.showError(t('admin.accounts.autoResetCredit.expiryInvalid'))
       return
     }
     if (
@@ -6609,6 +6649,11 @@ const handleSubmit = async () => {
 			newExtra.auto_reset_credit_enabled = autoResetCreditEnabled.value
 			newExtra.auto_reset_credit_5h_disabled = !autoResetCredit5hSelected.value
 			newExtra.auto_reset_credit_7d_disabled = !autoResetCredit7dSelected.value
+			if (autoResetCreditExpirySelected.value && isValidExpiryMinutes(autoResetCreditExpiryMinutes.value)) {
+				newExtra.auto_reset_credit_expiry_minutes = autoResetCreditExpiryMinutes.value
+			} else {
+				delete newExtra.auto_reset_credit_expiry_minutes
+			}
 			const assignAutoResetThreshold = (
 				key: 'auto_reset_credit_5h_threshold' | 'auto_reset_credit_7d_threshold',
 				draft: number
@@ -6765,6 +6810,7 @@ const handleSubmit = async () => {
       delete sanitizedExtra.auto_reset_credit_enabled
       delete sanitizedExtra.auto_reset_credit_5h_disabled
       delete sanitizedExtra.auto_reset_credit_7d_disabled
+      delete sanitizedExtra.auto_reset_credit_expiry_minutes
       delete sanitizedExtra.auto_reset_credit_5h_threshold
       delete sanitizedExtra.auto_reset_credit_7d_threshold
       delete sanitizedExtra.codex_auto_reset_credit_state

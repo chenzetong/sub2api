@@ -56,6 +56,25 @@ func TestNormalizeOpenAIAutoResetCreditExtra(t *testing.T) {
 		require.Error(t, err)
 	})
 
+	t.Run("可单独启用到期前触发且只接受有效的分钟数", func(t *testing.T) {
+		input := map[string]any{
+			OpenAIAutoResetCreditEnabledExtraKey:    true,
+			OpenAIAutoResetCredit5hDisabledExtraKey: true,
+			OpenAIAutoResetCredit7dDisabledExtraKey: true,
+			OpenAIAutoResetCreditExpiryExtraKey:     30.0,
+		}
+		extra, err := normalizeOpenAIAutoResetCreditExtra(PlatformOpenAI, AccountTypeOAuth, false, input)
+		require.NoError(t, err)
+		config := ResolveOpenAIAutoResetCreditConfig(&Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Extra: extra})
+		require.Equal(t, 30, config.ExpiryMinutes)
+		require.True(t, config.Disabled5h && config.Disabled7d)
+		for _, invalid := range []any{0, -1, 1.5, 1441, true, "abc"} {
+			input[OpenAIAutoResetCreditExpiryExtraKey] = invalid
+			_, err = normalizeOpenAIAutoResetCreditExtra(PlatformOpenAI, AccountTypeOAuth, false, input)
+			require.Error(t, err, "%v", invalid)
+		}
+	})
+
 	t.Run("阈值和账号类型严格校验", func(t *testing.T) {
 		_, err := normalizeOpenAIAutoResetCreditExtra(PlatformOpenAI, AccountTypeOAuth, false, map[string]any{
 			OpenAIAutoResetCreditEnabledExtraKey:     true,
@@ -249,22 +268,23 @@ func TestNotifyOpenAIAutoResetFromScheduler_CoolsDownPerAccount(t *testing.T) {
 }
 
 func TestSelectOpenAIAutoResetCandidate_FailsClosed(t *testing.T) {
+	now := time.Date(2026, 8, 31, 0, 0, 0, 0, time.UTC)
 	candidates := []openAIAutoResetCreditCandidate{
 		{ID: "later", ExpiresAt: "2026-09-02T00:00:00Z"},
 		{ID: "earlier", ExpiresAt: "2026-09-01T00:00:00Z"},
 	}
-	selected, err := selectOpenAIAutoResetCandidate(candidates, 2, nil, "cycle-a")
+	selected, err := selectOpenAIAutoResetCandidate(candidates, 2, nil, "cycle-a", now)
 	require.NoError(t, err)
 	require.Equal(t, "earlier", selected.ID)
 
 	_, err = selectOpenAIAutoResetCandidate([]openAIAutoResetCreditCandidate{
 		{ExpiresAt: "2026-09-01T00:00:00Z"},
-	}, 1, nil, "cycle-a")
+	}, 1, nil, "cycle-a", now)
 	require.Error(t, err)
 
 	_, err = selectOpenAIAutoResetCandidate(candidates, 2, &OpenAIAutoResetCreditState{
 		AttemptCycleHash: "cycle-a", AttemptCreditHash: shortOpenAIAutoResetHash("missing"),
-	}, "cycle-a")
+	}, "cycle-a", now)
 	require.Error(t, err, "模糊结果后原卡消失时不得切换下一张卡")
 }
 
@@ -563,6 +583,85 @@ func (r *autoResetTestAccountRepo) stateForTest() *OpenAIAutoResetCreditState {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return openAIAutoResetStateFromExtra(r.account.Extra)
+}
+
+func TestOpenAIQuotaAutoResetService_ExpiryOrUsage(t *testing.T) {
+	now := time.Now().UTC()
+	soon := now.Add(12 * time.Minute).Format(time.RFC3339)
+	later := now.Add(2 * time.Hour).Format(time.RFC3339)
+	expired := now.Add(-time.Minute).Format(time.RFC3339)
+	for _, tc := range []struct {
+		name               string
+		usageEnabled       bool
+		used               float64
+		liveExpiry         string
+		disableDuringQuery bool
+		wantTrigger        string
+	}{
+		{"仅到期，不要求用量", false, 0, soon, false, "expiry"},
+		{"仅到期，忽略已达标用量和过期卡", false, 99, expired, false, ""},
+		{"用量未到但卡即将过期", true, 20, soon, false, "expiry"},
+		{"卡未到期但用量已达标", true, 99, later, false, "7d"},
+		{"同时达标只消费一次", true, 99, soon, false, "7d"},
+		{"缓存临期但实时卡已更换", false, 0, later, false, ""},
+		{"查询中取消到期触发", true, 10, soon, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, repo, quota := newResetThresholdTestFixture(t, &OpenAIAutoResetCreditState{
+				Status: OpenAIAutoResetStatusAvailable, AvailableCount: 2, CheckedAt: now.Format(time.RFC3339),
+			}, 2)
+			repo.setExtraForTest(OpenAIAutoResetCreditExpiryExtraKey, 30)
+			repo.setExtraForTest(OpenAIAutoResetCredit5hDisabledExtraKey, true)
+			repo.setExtraForTest(OpenAIAutoResetCredit7dDisabledExtraKey, !tc.usageEnabled)
+			repo.setExtraForTest("codex_7d_used_percent", tc.used)
+			repo.setExtraForTest(openaiQuotaResetCreditsKey, map[string]any{
+				"available_count": 2, "credits": []any{map[string]any{"expires_at": later}, map[string]any{"expires_at": soon}},
+			})
+			quota.usage.RateLimit.SecondaryWindow.UsedPercent = tc.used
+			quota.usage.RateLimitResetCredits.Credits = []OpenAIRateLimitResetCreditDetail{{ExpiresAt: later}, {ExpiresAt: tc.liveExpiry}}
+			quota.usage.autoResetCandidates = []openAIAutoResetCreditCandidate{{ID: "later", ExpiresAt: later}, {ID: "first", ExpiresAt: tc.liveExpiry}}
+			if tc.disableDuringQuery {
+				quota.onQueryUsage = func() { repo.setExtraForTest(OpenAIAutoResetCreditExpiryExtraKey, nil) }
+			}
+			require.NoError(t, s.evaluateAccount(context.Background(), 501))
+			require.Positive(t, quota.queryCalls.Load())
+			if tc.wantTrigger == "" {
+				require.Zero(t, quota.resetCalls.Load())
+				return
+			}
+			require.Equal(t, tc.wantTrigger, repo.stateForTest().TriggerWindow)
+			require.EqualValues(t, 1, quota.resetCalls.Load())
+			if tc.liveExpiry == soon {
+				require.Equal(t, "first", quota.resetArgs[0][0])
+			}
+		})
+	}
+}
+
+func TestOpenAIQuotaAutoResetService_ExpiryScanIndependentOfUsage(t *testing.T) {
+	now := time.Now().UTC()
+	state := &OpenAIAutoResetCreditState{
+		Status: OpenAIAutoResetStatusAvailable, CheckedAt: now.Format(time.RFC3339), AvailableCount: 1,
+	}
+	s, repo, quota := newResetThresholdTestFixture(t, state, 1)
+	repo.setExtraForTest(OpenAIAutoResetCredit5hDisabledExtraKey, true)
+	repo.setExtraForTest(OpenAIAutoResetCredit7dDisabledExtraKey, true)
+	repo.setExtraForTest(OpenAIAutoResetCreditExpiryExtraKey, 5)
+	repo.setExtraForTest(openaiQuotaResetCreditsKey, &OpenAIRateLimitResetCredits{
+		AvailableCount: 1, Credits: []OpenAIRateLimitResetCreditDetail{{ExpiresAt: now.Add(time.Hour).Format(time.RFC3339)}},
+	})
+	require.NoError(t, s.evaluateAccount(context.Background(), 501))
+	require.Zero(t, quota.queryCalls.Load(), "未临期且卡明细新鲜时不重复查询")
+
+	// 用量一直新鲜，后台仍需独立刷新卡明细。上游即使没有返回用量窗口也能按到期时间用卡。
+	state.CheckedAt = now.Add(-openAIAutoResetSnapshotTTL - time.Second).Format(time.RFC3339)
+	expiry := now.Add(3 * time.Minute).Format(time.RFC3339)
+	quota.usage.RateLimit = nil
+	quota.usage.RateLimitResetCredits.Credits = []OpenAIRateLimitResetCreditDetail{{ExpiresAt: expiry}}
+	quota.usage.autoResetCandidates = []openAIAutoResetCreditCandidate{{ID: "new", ExpiresAt: expiry}}
+	require.NoError(t, s.evaluateAccount(context.Background(), 501))
+	require.EqualValues(t, 1, quota.resetCalls.Load())
+	require.Equal(t, "expiry", repo.stateForTest().TriggerWindow)
 }
 
 func TestOpenAIQuotaAutoResetService_ResetThresholdSkipsRequeryWhileNoCreditIsFresh(t *testing.T) {
@@ -1023,6 +1122,7 @@ func TestAdminUpdateAccount_StripsAutoResetCreditKeysWhenTypeChangesOffOAuth(t *
 			OpenAIAutoResetCredit7dDisabledExtraKey:  false,
 			OpenAIAutoResetCredit5hThresholdExtraKey: 0.9,
 			OpenAIAutoResetCredit7dThresholdExtraKey: 1.0,
+			OpenAIAutoResetCreditExpiryExtraKey:      30,
 			OpenAIAutoResetCreditStateExtraKey:       map[string]any{"status": OpenAIAutoResetStatusAvailable},
 			"custom_keep":                            "ok",
 		},
@@ -1042,6 +1142,7 @@ func TestAdminUpdateAccount_StripsAutoResetCreditKeysWhenTypeChangesOffOAuth(t *
 		OpenAIAutoResetCredit7dDisabledExtraKey,
 		OpenAIAutoResetCredit5hThresholdExtraKey,
 		OpenAIAutoResetCredit7dThresholdExtraKey,
+		OpenAIAutoResetCreditExpiryExtraKey,
 		OpenAIAutoResetCreditStateExtraKey,
 	} {
 		require.NotContains(t, updated.Extra, key)

@@ -297,10 +297,15 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 	state := openAIAutoResetStateFromExtra(account.Extra)
 	// 达到用卡阈值本应立即查询以便用卡；但 10 分钟内已确认无卡时，重查不会改变结论，
 	// 只会让调度热路径的通知把同一账号的上游额度接口打到十几秒一次。
-	needsQuery := openAIAutoResetSnapshotStale(account.Extra, now) ||
+	usageEnabled := !config.Disabled5h || !config.Disabled7d
+	needsQuery := (usageEnabled && openAIAutoResetSnapshotStale(account.Extra, now)) ||
 		(assessment.resetReached && !openAIAutoResetNoCreditConfirmed(state, now))
-	if assessment.pauseReached && !assessment.resetReached {
+	// 网关流量可持续刷新用量时间，但不会同步刷新卡明细。到期检查使用独立的查卡时间。
+	if config.ExpiryMinutes > 0 || (assessment.pauseReached && !assessment.resetReached) {
 		needsQuery = needsQuery || state == nil || state.Status == OpenAIAutoResetStatusChecking || state.Status == OpenAIAutoResetStatusFailed || openAIAutoResetStateStale(state, now)
+	}
+	if !needsQuery && config.ExpiryMinutes > 0 {
+		needsQuery = openAIAutoResetExpiryDue(account.Extra, config.ExpiryMinutes, now)
 	}
 	if needsQuery && openAIAutoResetQueryFailureBackoffActive(state, now) {
 		needsQuery = false
@@ -375,7 +380,18 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 	if !config.Enabled || !account.IsActive() || !account.Schedulable {
 		return finalizeWithoutRedeem("")
 	}
+	now = time.Now()
 	assessment = s.assessUsage(usage, account, config, now)
+	// 缓存只用于唤醒查询，实际消费必须以本次查询的卡和最新账号配置为准。
+	if !assessment.resetReached && config.ExpiryMinutes > 0 && available > 0 {
+		for _, credit := range usage.autoResetCandidates {
+			if openAIAutoResetExpiring(credit.ExpiresAt, config.ExpiryMinutes, now) {
+				assessment.triggerWindow = "expiry"
+				assessment.resetReached = true
+				break
+			}
+		}
+	}
 	if !assessment.resetReached {
 		return finalizeWithoutRedeem(assessment.triggerWindow)
 	}
@@ -401,7 +417,7 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 	if attemptState == nil {
 		attemptState = state
 	}
-	candidate, selectErr := selectOpenAIAutoResetCandidate(usage.autoResetCandidates, available, attemptState, cycleHash)
+	candidate, selectErr := selectOpenAIAutoResetCandidate(usage.autoResetCandidates, available, attemptState, cycleHash, now)
 	if selectErr != nil {
 		if latestState != nil && (latestState.Status == OpenAIAutoResetStatusResetting || latestState.Status == OpenAIAutoResetStatusSuccess) {
 			return nil
@@ -413,6 +429,10 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 		}
 		copyOpenAIAutoResetAttempt(failed, attemptState)
 		return s.failState(ctx, accountID, failed, infraerrors.Reason(selectErr), selectErr)
+	}
+	// 同周期重试可能绑定了另一张卡，不能因其他卡即将过期而消费它。
+	if assessment.triggerWindow == "expiry" && !openAIAutoResetExpiring(candidate.ExpiresAt, config.ExpiryMinutes, now) {
+		return finalizeWithoutRedeem("")
 	}
 	creditHash := shortOpenAIAutoResetHash(candidate.ID)
 	stableKey := fmt.Sprintf("oarc:%d:%s:%s", accountID, creditHash, cycleHash)
@@ -627,19 +647,42 @@ func (s *OpenAIQuotaAutoResetService) persistFreshUsage(ctx context.Context, acc
 	return s.quota.CacheResetCreditsSnapshot(ctx, accountID, usage.RateLimitResetCredits)
 }
 
-func selectOpenAIAutoResetCandidate(candidates []openAIAutoResetCreditCandidate, available int, previous *OpenAIAutoResetCreditState, cycleHash string) (openAIAutoResetCreditCandidate, error) {
+func openAIAutoResetExpiring(expiresAt string, minutes int, now time.Time) bool {
+	expiry, err := time.Parse(time.RFC3339, expiresAt)
+	return err == nil && expiry.After(now) && expiry.Sub(now) <= time.Duration(minutes)*time.Minute
+}
+
+func openAIAutoResetExpiryDue(extra map[string]any, minutes int, now time.Time) bool {
+	raw, err := json.Marshal(extra[openaiQuotaResetCreditsKey])
+	var snapshot OpenAIRateLimitResetCredits
+	if err != nil || json.Unmarshal(raw, &snapshot) != nil || snapshot.AvailableCount <= 0 {
+		return false
+	}
+	for _, credit := range snapshot.Credits {
+		if openAIAutoResetExpiring(credit.ExpiresAt, minutes, now) {
+			return true
+		}
+	}
+	return false
+}
+
+func selectOpenAIAutoResetCandidate(candidates []openAIAutoResetCreditCandidate, available int, previous *OpenAIAutoResetCreditState, cycleHash string, now time.Time) (openAIAutoResetCreditCandidate, error) {
 	if available <= 0 {
 		return openAIAutoResetCreditCandidate{}, infraerrors.Conflict("OPENAI_AUTO_RESET_NO_CREDIT", "no reset credit is available")
 	}
 	if len(candidates) < available {
 		return openAIAutoResetCreditCandidate{}, infraerrors.Conflict("OPENAI_AUTO_RESET_CREDIT_DETAILS_INCOMPLETE", "reset credit details are incomplete")
 	}
+	sorted := make([]openAIAutoResetCreditCandidate, 0, len(candidates))
 	for _, candidate := range candidates {
-		if _, err := time.Parse(time.RFC3339, candidate.ExpiresAt); err != nil {
+		expiry, err := time.Parse(time.RFC3339, candidate.ExpiresAt)
+		if err != nil {
 			return openAIAutoResetCreditCandidate{}, infraerrors.Conflict("OPENAI_AUTO_RESET_CREDIT_EXPIRY_INVALID", "reset credit expiration is invalid")
 		}
+		if expiry.After(now) {
+			sorted = append(sorted, candidate)
+		}
 	}
-	sorted := append([]openAIAutoResetCreditCandidate(nil), candidates...)
 	sort.SliceStable(sorted, func(i, j int) bool {
 		left, leftErr := time.Parse(time.RFC3339, sorted[i].ExpiresAt)
 		right, rightErr := time.Parse(time.RFC3339, sorted[j].ExpiresAt)
