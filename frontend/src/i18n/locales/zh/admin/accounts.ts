@@ -1239,13 +1239,16 @@ export default {
 	  },
       autoResetCredit: {
 	    title: '自动使用重置卡',
-	    hint: '仅在实际用量达到阈值时使用最早到期的可用卡；默认关闭。无卡或失败时账号保持暂停。',
+	    hint: '任一已选条件满足时，自动使用一张最早到期的可用卡。只勾选「到期前使用」时，不看用量。',
+	    conditionExpiry: '到期前使用',
+	    expiryMinutes: '提前时间（分钟）',
+	    expiryInvalid: '提前时间须为 1–1440 之间的整数分钟。',
 	    condition5h: '5h 触发',
 	    condition7d: '7d 触发',
 	    conditionRequired: '请至少选择一个自动用卡触发条件。',
 	    threshold5h: '5h 自动用卡阈值(%)',
 	    threshold7d: '7d 自动用卡阈值(%)',
-	    thresholdHint: '勾选的窗口独立判断，任一达到自身阈值即触发。可填写 0.1–100，默认均为 100。',
+	    thresholdHint: '用量阈值可设为 0.1%–100%。到期前可提前 1–1440 分钟，默认 30 分钟。后台每分钟检查一次。',
 	    thresholdInvalid: '自动使用重置卡阈值必须在 0.1% 到 100% 之间。'
 	  },
       // Quota control (Anthropic OAuth/SetupToken only)

@@ -16,6 +16,7 @@ const (
 	OpenAIAutoResetCredit7dThresholdExtraKey = "auto_reset_credit_7d_threshold"
 	OpenAIAutoResetCredit5hDisabledExtraKey  = "auto_reset_credit_5h_disabled"
 	OpenAIAutoResetCredit7dDisabledExtraKey  = "auto_reset_credit_7d_disabled"
+	OpenAIAutoResetCreditExpiryExtraKey      = "auto_reset_credit_expiry_minutes"
 	OpenAIAutoResetCreditStateExtraKey       = "codex_auto_reset_credit_state"
 
 	openAIAutoResetCreditDefaultThreshold = 1.0
@@ -25,11 +26,12 @@ const (
 // OpenAIAutoResetCreditConfig 是账号级自动用卡配置。阈值采用 0-1 比例，
 // 避免后端调度与前端百分比展示混用同一数值语义。
 type OpenAIAutoResetCreditConfig struct {
-	Enabled     bool
-	Threshold5h float64
-	Threshold7d float64
-	Disabled5h  bool
-	Disabled7d  bool
+	Enabled       bool
+	Threshold5h   float64
+	Threshold7d   float64
+	Disabled5h    bool
+	Disabled7d    bool
+	ExpiryMinutes int // 0 表示未选择到期前触发。
 }
 
 // ResolveOpenAIAutoResetCreditConfig 只接受 OpenAI OAuth 母账号；历史账号未配置时
@@ -45,6 +47,7 @@ func ResolveOpenAIAutoResetCreditConfig(account *Account) OpenAIAutoResetCreditC
 	config.Enabled = resolveAccountExtraBool(account.Extra, OpenAIAutoResetCreditEnabledExtraKey)
 	config.Disabled5h = resolveAccountExtraBool(account.Extra, OpenAIAutoResetCredit5hDisabledExtraKey)
 	config.Disabled7d = resolveAccountExtraBool(account.Extra, OpenAIAutoResetCredit7dDisabledExtraKey)
+	config.ExpiryMinutes, _ = openAIAutoResetExpiryMinutes(account.Extra[OpenAIAutoResetCreditExpiryExtraKey])
 	if value, ok := resolveAccountExtraNumber(account.Extra, OpenAIAutoResetCredit5hThresholdExtraKey); ok && isValidOpenAIAutoResetThreshold(value) {
 		config.Threshold5h = value
 	}
@@ -56,6 +59,14 @@ func ResolveOpenAIAutoResetCreditConfig(account *Account) OpenAIAutoResetCreditC
 
 func isOpenAIAutoResetCreditAccount(account *Account) bool {
 	return account != nil && account.Platform == PlatformOpenAI && account.Type == AccountTypeOAuth && !account.IsShadow()
+}
+
+func openAIAutoResetExpiryMinutes(raw any) (int, bool) {
+	value, ok := parseOpenAIAutoResetThreshold(raw)
+	if !ok || value < 1 || value > 24*60 || math.Trunc(value) != value {
+		return 0, false
+	}
+	return int(value), true
 }
 
 // normalizeOpenAIAutoResetCreditExtra 校验管理请求中的配置并剥离服务运行态。
@@ -72,7 +83,8 @@ func normalizeOpenAIAutoResetCreditExtra(platform, accountType string, isShadow 
 	_, has7d := normalized[OpenAIAutoResetCredit7dThresholdExtraKey]
 	_, hasDisabled5h := normalized[OpenAIAutoResetCredit5hDisabledExtraKey]
 	_, hasDisabled7d := normalized[OpenAIAutoResetCredit7dDisabledExtraKey]
-	if !hasEnabled && !has5h && !has7d && !hasDisabled5h && !hasDisabled7d {
+	expiry, hasExpiry := normalized[OpenAIAutoResetCreditExpiryExtraKey]
+	if !hasEnabled && !has5h && !has7d && !hasDisabled5h && !hasDisabled7d && !hasExpiry {
 		return normalized, nil
 	}
 	if platform != PlatformOpenAI || accountType != AccountTypeOAuth || isShadow {
@@ -97,7 +109,14 @@ func normalizeOpenAIAutoResetCreditExtra(platform, accountType string, isShadow 
 			}
 		}
 	}
-	if enabled && normalized[OpenAIAutoResetCredit5hDisabledExtraKey] == true && normalized[OpenAIAutoResetCredit7dDisabledExtraKey] == true {
+	if hasExpiry {
+		minutes, valid := openAIAutoResetExpiryMinutes(expiry)
+		if !valid {
+			return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_AUTO_RESET_CREDIT_EXPIRY_INVALID", "auto_reset_credit_expiry_minutes must be an integer from 1 to 1440")
+		}
+		normalized[OpenAIAutoResetCreditExpiryExtraKey] = minutes
+	}
+	if enabled && !hasExpiry && normalized[OpenAIAutoResetCredit5hDisabledExtraKey] == true && normalized[OpenAIAutoResetCredit7dDisabledExtraKey] == true {
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_AUTO_RESET_CREDIT_CONDITION_REQUIRED", "at least one automatic reset credit condition must be selected")
 	}
 	for _, key := range []string{
@@ -131,6 +150,7 @@ func stripOpenAIAutoResetCreditManagedExtra(extra map[string]any, stripConfig bo
 		delete(extra, OpenAIAutoResetCredit7dThresholdExtraKey)
 		delete(extra, OpenAIAutoResetCredit5hDisabledExtraKey)
 		delete(extra, OpenAIAutoResetCredit7dDisabledExtraKey)
+		delete(extra, OpenAIAutoResetCreditExpiryExtraKey)
 	}
 	return extra
 }
