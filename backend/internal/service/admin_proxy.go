@@ -255,13 +255,6 @@ func proxyExitIdentityChanged(before, after *Proxy) bool {
 		!reflect.DeepEqual(before.Extra, after.Extra)
 }
 
-func sameOptionalInt64(left, right *int64) bool {
-	if left == nil || right == nil {
-		return left == right
-	}
-	return *left == *right
-}
-
 func (s *adminServiceImpl) deleteProxyLatency(proxyID int64) {
 	if s == nil || s.proxyLatencyCache == nil || proxyID <= 0 {
 		return
